@@ -964,12 +964,16 @@ func (r *Raft) leaderLoop() {
 // verifyLeader must be called from the main thread for safety.
 // Causes the followers to attempt an immediate heartbeat.
 func (r *Raft) verifyLeader(v *verifyFuture) {
-	// Current leader always votes for self
-	v.votes = 1
+	// Current leader only votes for self if it is a voter in the latest configuration
+	if hasVote(r.configurations.latest, r.localID) {
+		v.votes = 1
+	} else {
+		v.votes = 0
+	}
 
 	// Set the quorum size, hot-path for single node
 	v.quorumSize = r.quorumSize()
-	if v.quorumSize == 1 {
+	if v.votes >= v.quorumSize {
 		v.respond(nil)
 		return
 	}
@@ -978,12 +982,17 @@ func (r *Raft) verifyLeader(v *verifyFuture) {
 	v.notifyCh = r.verifyCh
 	r.leaderState.notify[v] = struct{}{}
 
-	// Trigger immediate heartbeats
-	for _, repl := range r.leaderState.replState {
-		repl.notifyLock.Lock()
-		repl.notify[v] = struct{}{}
-		repl.notifyLock.Unlock()
-		asyncNotifyCh(repl.notifyCh)
+	// Trigger immediate heartbeats to voters only
+	for _, server := range r.configurations.latest.Servers {
+		if server.Suffrage != Voter || server.ID == r.localID {
+			continue
+		}
+		if repl, ok := r.leaderState.replState[server.ID]; ok {
+			repl.notifyLock.Lock()
+			repl.notify[v] = struct{}{}
+			repl.notifyLock.Unlock()
+			asyncNotifyCh(repl.notifyCh)
+		}
 	}
 }
 
