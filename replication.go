@@ -110,6 +110,42 @@ func (s *followerReplication) notifyAll(leader bool) {
 	}
 }
 
+// snapshotNotify returns the verifyFutures currently waiting before an RPC is
+// sent, so that only futures registered prior to the RPC can be confirmed by
+// its response.
+func (s *followerReplication) snapshotNotify() []*verifyFuture {
+	s.notifyLock.Lock()
+	defer s.notifyLock.Unlock()
+	if len(s.notify) == 0 {
+		return nil
+	}
+	pending := make([]*verifyFuture, 0, len(s.notify))
+	for v := range s.notify {
+		pending = append(pending, v)
+	}
+	return pending
+}
+
+// notifyMatched notifies only the snapshotted verifyFutures that are still
+// registered in s.notify.
+func (s *followerReplication) notifyMatched(pending []*verifyFuture, leader bool) {
+	if len(pending) == 0 {
+		return
+	}
+	var toVote []*verifyFuture
+	s.notifyLock.Lock()
+	for _, v := range pending {
+		if _, ok := s.notify[v]; ok {
+			delete(s.notify, v)
+			toVote = append(toVote, v)
+		}
+	}
+	s.notifyLock.Unlock()
+	for _, v := range toVote {
+		v.vote(leader)
+	}
+}
+
 // cleanNotify is used to delete notify, .
 func (s *followerReplication) cleanNotify(v *verifyFuture) {
 	s.notifyLock.Lock()
@@ -203,6 +239,7 @@ func (r *Raft) replicateTo(s *followerReplication, lastIndex uint64) (shouldStop
 	// Create the base request
 	var req AppendEntriesRequest
 	var resp AppendEntriesResponse
+	var pending []*verifyFuture
 	var start time.Time
 	var peer Server
 
@@ -226,6 +263,9 @@ START:
 		return
 	}
 
+	// Snapshot pending verifyFutures before sending the RPC
+	pending = s.snapshotNotify()
+
 	// Make the RPC call
 	start = time.Now()
 	if err := r.trans.AppendEntries(peer.ID, peer.Address, &req, &resp); err != nil {
@@ -247,7 +287,7 @@ START:
 	// Update s based on success
 	if resp.Success {
 		// Update our replication state
-		updateLastAppended(s, &req)
+		updateLastAppended(s, &req, pending)
 
 		// Clear any failures, allow pipelining
 		s.failures = 0
@@ -339,6 +379,9 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 	s.peerLock.RUnlock()
 
 	r.logger.Info("installing snapshot on", "peer", peer.ID, "id", snapID, "size", req.Size)
+	// Snapshot pending verifyFutures before sending the RPC
+	pending := s.snapshotNotify()
+
 	// Make the call
 	start := time.Now()
 	var resp InstallSnapshotResponse
@@ -373,8 +416,8 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 		// Clear any failures
 		s.failures = 0
 
-		// Notify we are still leader
-		s.notifyAll(true)
+		// Notify we are still leader for futures registered before this RPC
+		s.notifyMatched(pending, true)
 	} else {
 		s.failures++
 		r.logger.Warn("installSnapshot rejected to", "peer", peer.ID, "id", snapID)
@@ -408,6 +451,7 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 		peer := s.peer
 		s.peerLock.RUnlock()
 
+		pending := s.snapshotNotify()
 		start := time.Now()
 		if err := r.trans.AppendEntries(peer.ID, peer.Address, &req, &resp); err != nil {
 			nextBackoffTime := cappedExponentialBackoff(failureWait, failures, maxFailureScale, r.config().HeartbeatTimeout/2)
@@ -434,7 +478,11 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 				metrics.MeasureSince([]string{"raft", "replication", "heartbeat", string(peer.ID)}, start)
 			}
 
-			s.notifyAll(resp.Success)
+			if resp.Success {
+				s.notifyMatched(pending, true)
+			} else {
+				s.notifyAll(false)
+			}
 		}
 	}
 }
@@ -559,7 +607,7 @@ func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, stopCh, 
 			}
 
 			// Update our replication state
-			updateLastAppended(s, req)
+			updateLastAppended(s, req, nil)
 		case <-stopCh:
 			return
 		}
@@ -652,7 +700,7 @@ func (r *Raft) handleStaleTerm(s *followerReplication) {
 // updateLastAppended is used to update follower replication state after a
 // successful AppendEntries RPC.
 // TODO: This isn't used during InstallSnapshot, but the code there is similar.
-func updateLastAppended(s *followerReplication, req *AppendEntriesRequest) {
+func updateLastAppended(s *followerReplication, req *AppendEntriesRequest, pending []*verifyFuture) {
 	// Mark any inflight logs as committed
 	if logs := req.Entries; len(logs) > 0 {
 		last := logs[len(logs)-1]
@@ -660,6 +708,6 @@ func updateLastAppended(s *followerReplication, req *AppendEntriesRequest) {
 		s.commitment.match(s.peer.ID, last.Index)
 	}
 
-	// Notify still leader
-	s.notifyAll(true)
+	// Notify still leader for futures registered before this RPC
+	s.notifyMatched(pending, true)
 }
